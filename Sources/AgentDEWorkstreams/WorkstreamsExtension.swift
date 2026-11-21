@@ -22,7 +22,10 @@ public final class WorkstreamsExtension: AgentDEExtension, WidgetProvider {
         model.startWorkstreams()
     }
 
-    public func stop() { model.saveTranscriptSnapshots() }
+    public func stop() {
+        model.saveTranscriptSnapshots()
+        model.flushWrites(timeout: 3)
+    }
 
     public func settingsView() -> AnyView? {
         AnyView(Form { MemoryLimitSetting(store: model.workstreamStore) }.formStyle(.grouped))

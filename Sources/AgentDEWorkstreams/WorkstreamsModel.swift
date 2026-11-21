@@ -294,7 +294,8 @@ public final class WorkstreamsModel {
         guard let tab else { return }
         switch request.action {
         case "open":
-            if let path = request.path { host.openInViewer(path, tab: tab.id, select: false) }
+            // Files, or pages on this Mac: a request file can't send the viewer (and its sign-ins) to other sites.
+            if let path = request.path, path.hasPrefix("/") || LoopbackURL.isLoopback(path) { host.openInViewer(path, tab: tab.id, select: false) }
         default:
             DebugLog.log("unknown workstream request \(request.action)", "workstream")
         }
@@ -313,7 +314,8 @@ public final class WorkstreamsModel {
                       let tab = tabs.first(where: { $0.agentSession == session }),
                       tab.agentPresent, tab.state == .none || tab.state == .doneUnseen else { continue }
                 DebugLog.log("ask \(ask.id) in \(workstream.id.prefix(8)) defaulted to \(option)", "workstream")
-                host.type(ask.reply(option, byDefault: true) + "\r", into: tab.id)
+                // Resolved only once it reached the agent; otherwise it's tried again on the next pass.
+                guard host.type(ask.reply(option, byDefault: true) + "\r", into: tab.id) else { continue }
                 modifyWorkstream(workstream.id) { $0.resolve(ask: ask.id, by: "default", answer: option) }
             }
         }
@@ -634,15 +636,36 @@ public final class WorkstreamsModel {
     /// The tab whose agent asked: the one running that session. An ask from before agents were recorded goes to
     /// the tab you're looking at.
     private func recipient(of ask: Workstream.Ask, viewing tab: TabInfo) -> TabInfo? {
-        guard let session = ask.agent else { return tab }
-        if let target = tabs.first(where: { $0.agentSession == session }) { return target }
+        switch Self.askRecipient(session: ask.agent, tabs: tabs) {
+        case .viewing:
+            return tab
+        case .tab(let id):
+            return tabs.first { $0.id == id }
+        case .notRunning(let title):
+            host.showProblem("The agent that asked isn't running",
+                             "\(title) is back at its shell. Resume the session there to answer, or dismiss the question. Nothing was sent.")
+            return nil
+        case .notOpen:
+            break
+        }
         host.showProblem("The agent that asked isn't open",
                          "Resume its session from Recent to answer it there, or dismiss the question. Nothing was sent.")
         return nil
     }
 
+    enum AskRecipient: Equatable { case viewing, tab(UUID), notRunning(String), notOpen }
+
+    /// Where an answer to an ask from `session` goes: the tab running that session, but only while its agent
+    /// runs (the tab keeps the session after the agent quits, and typing then would run the reply in the shell).
+    static func askRecipient(session: String?, tabs: [TabInfo]) -> AskRecipient {
+        guard let session else { return .viewing }
+        guard let target = tabs.first(where: { $0.agentSession == session }) else { return .notOpen }
+        return target.agentPresent ? .tab(target.id) : .notRunning(target.title)
+    }
+
     private func notDelivered(_ ask: Workstream.Ask, to tab: TabInfo) {
-        host.showProblem("Couldn't reach \(tab.title)", "Its terminal isn't running yet. Open the tab and answer again; the question is still open.")
+        host.showProblem("Couldn't answer in \(tab.title) yet",
+                         "It's waiting on something in its chat (a permission prompt, say), you have text there that can't be set aside, or its terminal isn't running. The question is still open: answer again in a moment.")
     }
 
     /// Links a ticket (a key like ENG-123, owner/repo#12, or a link) to the tab's workstream; false if it isn't one.
@@ -741,6 +764,17 @@ public final class WorkstreamsModel {
     func toggleHidden(_ key: String, in tab: TabInfo) {
         guard let id = workstreamID(of: tab) else { return }
         modifyWorkstream(id) { $0.toggleHidden(key) }
+    }
+
+    /// Waits for queued workstream writes (a rule you just added, say) before the app quits; at most `timeout`,
+    /// so another process holding a workstream's lock can't hang quitting. Returns whether they all finished.
+    @discardableResult
+    func flushWrites(timeout: TimeInterval) -> Bool {
+        let done = DispatchSemaphore(value: 0)
+        workstreamQueue.async { done.signal() }
+        let finished = done.wait(timeout: .now() + timeout) == .success
+        if !finished { DebugLog.log("quit with workstream writes still queued (a lock held elsewhere)", "workstream") }
+        return finished
     }
 
         /// Applies a change now (so the panel updates at once) and writes it under the workstream's lock.

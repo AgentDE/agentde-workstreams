@@ -1,0 +1,23 @@
+import AgentDEKit
+@testable import AgentDEWorkstreams
+import Foundation
+import Testing
+
+/// Answers from the panel reach the agent that asked, and only while it runs.
+@Suite("Answering asks")
+struct AnswerTests {
+    func tab(_ session: String?, present: Bool, title: String = "t") -> TabInfo {
+        TabInfo(id: UUID(), groupID: UUID(), kind: .agent, folder: "/tmp", groupFolder: "/tmp", title: title,
+                agentSession: session, agentPresent: present, state: .none)
+    }
+
+    @Test func onlyARunningAgentGetsTheAnswer() {
+        let running = tab("s-1", present: true)
+        #expect(WorkstreamsModel.askRecipient(session: "s-1", tabs: [running]) == .tab(running.id))
+        // Quit back to its shell: the tab still has the session, but typing would run the reply there.
+        let quit = tab("s-1", present: false, title: "fix login")
+        #expect(WorkstreamsModel.askRecipient(session: "s-1", tabs: [quit]) == .notRunning("fix login"))
+        #expect(WorkstreamsModel.askRecipient(session: "s-2", tabs: [running]) == .notOpen)
+        #expect(WorkstreamsModel.askRecipient(session: nil, tabs: []) == .viewing)
+    }
+}
