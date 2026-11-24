@@ -21,6 +21,7 @@ struct WorkstreamPanel: View {
                         .padding(.horizontal, 12).padding(.vertical, 6)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
+                ConnectAgentsCard()
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 0) {
                         sections(now: context.date)

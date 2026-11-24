@@ -28,7 +28,7 @@ public final class WorkstreamsExtension: AgentDEExtension, WidgetProvider {
     }
 
     public func settingsView() -> AnyView? {
-        AnyView(Form { MemoryLimitSetting(store: model.workstreamStore) }.formStyle(.grouped))
+        AnyView(Form { ConnectAgentsSetting(model: model); MemoryLimitSetting(store: model.workstreamStore) }.formStyle(.grouped))
     }
 
     /// Claude's 5-hour and 7-day limits used, from the status line.

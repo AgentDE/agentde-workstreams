@@ -30,6 +30,8 @@ public final class WorkstreamsModel {
         }
         return WorkstreamStore()
     }()
+    /// Whether Claude Code and Codex are connected to the workstream server (`Registration.swift`).
+    var registration: WorkstreamRegistration.Status = .unknown
     @ObservationIgnored let workstreamQueue = DispatchQueue(label: "agentde.workstreams", qos: .utility)
     /// Per workstream: why its changes aren't saved, until they all are (shown at the top of its panel).
     var writeErrors: [String: String] = [:]
@@ -145,6 +147,7 @@ public final class WorkstreamsModel {
     /// Gives restored tabs without one a workstream id, then loads the workstreams and starts watching.
     func startWorkstreams() {
         assignWorkstreams()
+        checkRegistration()
         try? FileManager.default.createDirectory(at: workstreamStore.directory, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
         // FSEvents reports real paths (`/private/tmp/…`), which `resolvingSymlinksInPath` would shorten.
