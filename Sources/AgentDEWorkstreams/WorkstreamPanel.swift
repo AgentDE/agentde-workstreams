@@ -541,6 +541,7 @@ private struct AskCard: View {
                         let isDefault = option == ask.defaultOption
                         Button { store.answer(ask, with: option, in: tab) } label: {
                             Text(option).font(.system(size: 12, weight: isDefault ? .semibold : .medium))
+                                .multilineTextAlignment(.leading)
                                 .padding(.horizontal, 10).padding(.vertical, 4)
                                 .background(RoundedRectangle(cornerRadius: 6).fill(Theme.needsYou.opacity(isDefault ? 0.34 : 0.2)))
                                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.needsYou.opacity(isDefault ? 0.7 : 0), lineWidth: 1))
@@ -742,7 +743,9 @@ private struct PinnedFileRow: View {
 }
 
 /// Lays out its children left to right, wrapping onto new lines.
-private struct FlowRow: Layout {
+/// Lays buttons out left to right, wrapping to a new row when one doesn't fit; a button wider than the row on
+/// its own gets the row's width, so its text wraps instead of running off the edge.
+struct FlowRow: Layout {
     var spacing: CGFloat = 6
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
@@ -753,22 +756,25 @@ private struct FlowRow: Layout {
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
         let rows = arrange(subviews, width: bounds.width)
         for (index, point) in rows.points.enumerated() {
-            subviews[index].place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y), proposal: .unspecified)
+            subviews[index].place(at: CGPoint(x: bounds.minX + point.x, y: bounds.minY + point.y),
+                                  proposal: ProposedViewSize(rows.sizes[index]))
         }
     }
 
-    private func arrange(_ subviews: Subviews, width: CGFloat) -> (points: [CGPoint], width: CGFloat, height: CGFloat) {
-        var points: [CGPoint] = []
+    private func arrange(_ subviews: Subviews, width: CGFloat) -> (points: [CGPoint], sizes: [CGSize], width: CGFloat, height: CGFloat) {
+        var points: [CGPoint] = [], sizes: [CGSize] = []
         var x: CGFloat = 0, y: CGFloat = 0, rowHeight: CGFloat = 0, maxWidth: CGFloat = 0
         for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+            var size = subview.sizeThatFits(.unspecified)
+            if size.width > width { size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil)) }
             if x > 0, x + size.width > width { x = 0; y += rowHeight + spacing; rowHeight = 0 }
             points.append(CGPoint(x: x, y: y))
+            sizes.append(size)
             x += size.width + spacing
             rowHeight = max(rowHeight, size.height)
             maxWidth = max(maxWidth, x - spacing)
         }
-        return (points, maxWidth, y + rowHeight)
+        return (points, sizes, maxWidth, y + rowHeight)
     }
 }
 
