@@ -41,9 +41,8 @@ public final class WorkstreamsExtension: AgentDEExtension, WidgetProvider {
 
     public func launchEnvironment(for tab: TabInfo) -> [String: String] {
         guard host != nil else { return [:] }
-        if model.workstreamID(of: tab) == nil { model.setWorkstreamID(UUID().uuidString, of: tab.id) }
         var env = [WorkstreamEnvironment.tabID: tab.id.uuidString]
-        // The workstream this terminal's agent sessions attach to, for the `workstream` MCP server.
+        // The workstream this terminal's agent sessions attach to, when the tab has one, for the `workstream` MCP server.
         if let id = model.workstreamID(of: tab) { env[WorkstreamEnvironment.workstreamID] = id }
         let dir = model.workstreamStore.directory.path
         if dir != WorkstreamStore.defaultDirectory.path { env["WORKSTREAM_DIR"] = dir }
@@ -52,7 +51,10 @@ public final class WorkstreamsExtension: AgentDEExtension, WidgetProvider {
 
     public func agentSessionsChanged() { model.attachAgentSessions() }
     public func liveSessionsChanged(_ live: Set<String>) { model.updateLiveSessions(live) }
-    public func agentWentIdle(_ tab: TabInfo) { model.takeDueDefaults() }
+    public func agentWentIdle(_ tab: TabInfo) {
+        model.takeDueDefaults()
+        model.clearLapsedStatus(after: tab)
+    }
 
     public func tabClosing(_ tab: TabInfo) { model.detachAgent(of: tab) }
 
@@ -74,10 +76,21 @@ public final class WorkstreamsExtension: AgentDEExtension, WidgetProvider {
 
     public func wantsAttention(_ tab: TabInfo) -> Bool { host != nil && !model.openAsks(for: tab).isEmpty }
 
+    public func declaredStatus(_ tab: TabInfo) -> DeclaredStatus? { host != nil ? model.declaredStatus(for: tab) : nil }
+
     public func sidePanelTabs(for tab: TabInfo) -> [SidePanelTab] {
-        guard host != nil, tab.isAgent else { return [] }
-        return [SidePanelTab(id: "workstream", title: "Workstream", symbol: "list.bullet.rectangle",
-                             view: AnyView(WorkstreamPanel(tab: tab).environment(model)))]
+        guard host != nil else { return [] }
+        return Self.panelTabs(for: tab).map { id, title, symbol in
+            SidePanelTab(id: id, title: title, symbol: symbol,
+                         view: id == "activity" ? AnyView(ActivityPanel(tab: tab).environment(model)) : AnyView(WorkstreamPanel(tab: tab).environment(model)))
+        }
+    }
+
+    /// Its side-panel tabs for a tab: the workstream (the shared record) and the agent's Activity, for every agent
+    /// tab, in a workstream or not.
+    static func panelTabs(for tab: TabInfo) -> [(id: String, title: String, symbol: String)] {
+        guard tab.isAgent else { return [] }
+        return [("workstream", "Workstream", "list.bullet.rectangle"), ("activity", "Activity", "clock.arrow.circlepath")]
     }
 
     public func viewerAccessory(for tab: TabInfo, item: String) -> AnyView? {

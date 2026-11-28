@@ -2,7 +2,7 @@ import AgentDEKit
 import AppKit
 import SwiftUI
 
-/// Connecting Claude Code and Codex to the workstream server, from the app: its bundled register-workstream.sh,
+/// Connecting Claude Code, Codex and Antigravity to the workstream server, from the app: its bundled register-workstream.sh,
 /// run as a dry run (at launch) to see what's missing, then for real when you click Connect and confirm the
 /// changes. It edits their global config, so it never runs without that click.
 enum WorkstreamRegistration {
@@ -15,10 +15,10 @@ enum WorkstreamRegistration {
     /// The script inside this app (a download has no checkout); it registers the app it's in.
     static var script: String? { Bundle.main.path(forResource: "register-workstream", ofType: "sh") }
 
-    /// The dry run's lines after its header: the changes still to make. None means connected.
+    /// The dry run's lines after its header, less its notes: the changes still to make. None means connected.
     static func changes(fromDryRun output: String) -> [String] {
         output.split(separator: "\n").map(String.init)
-            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.hasPrefix("Dry run:") }
+            .filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty && !$0.hasPrefix("Dry run:") && !$0.hasPrefix("Note:") }
     }
 
     /// An app opened from the Dock doesn't get your shell's PATH: `claude` is found where it's usually installed.
@@ -56,6 +56,16 @@ enum WorkstreamRegistration {
 
 extension WorkstreamsModel {
     func checkRegistration() {
+        registrationCheckedAt = Date()
+        if registrationObserver == nil {
+            // Connect can also be done from a terminal (register-workstream.sh --yes): while the card shows, look
+            // again when the app comes to the front, at most every 30 s (the dry run asks `claude mcp get`).
+            registrationObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                                                                          object: nil, queue: .main) { [weak self] _ in
+                guard let self, case .needed = self.registration, Date().timeIntervalSince(self.registrationCheckedAt) > 30 else { return }
+                self.checkRegistration()
+            }
+        }
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let status = WorkstreamRegistration.check()
             DispatchQueue.main.async { self?.registration = status }
@@ -66,8 +76,9 @@ extension WorkstreamsModel {
     func connectAgents() {
         guard case .needed(let changes) = registration else { return }
         let alert = NSAlert()
-        alert.messageText = "Connect Claude Code and Codex to workstreams?"
-        alert.informativeText = "This adds the workstream MCP server, an allow rule for its tools and its hooks to Claude Code and Codex. "
+        alert.messageText = "Connect your agents (Claude Code, Codex, Antigravity)?"
+        alert.informativeText = "This adds the workstream MCP server (and agentde-msg, for messages between agents, when the app has it), "
+            + "allow rules for their tools and their hooks to Claude Code, Codex and Antigravity. "
             + "Settings are backed up first, and it does nothing outside \(AppBrand.name) tabs.\n\n" + changes.prefix(12).joined(separator: "\n")
         alert.addButton(withTitle: "Connect")
         alert.addButton(withTitle: "Cancel")
@@ -79,7 +90,7 @@ extension WorkstreamsModel {
                 self?.registration = status
                 DebugLog.log("register-workstream: \(result.ok ? "ok" : "failed"): \(result.output.suffix(300))", "workstream")
                 if !result.ok || status != .connected {
-                    self?.host.showProblem("Couldn't connect Claude Code and Codex",
+                    self?.host.showProblem("Couldn't connect your agents",
                                            "register-workstream.sh said: \(result.output.suffix(400)) Is `claude` installed?")
                 }
             }
@@ -97,7 +108,7 @@ struct ConnectAgentsCard: View {
             HStack(spacing: 10) {
                 Image(systemName: "link").foregroundStyle(theme.secondary)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Connect Claude Code and Codex").font(.system(size: 12, weight: .semibold)).foregroundStyle(theme.text)
+                    Text("Connect your agents").font(.system(size: 12, weight: .semibold)).foregroundStyle(theme.text)
                     Text("Agents fill in this panel through the workstream MCP server.").font(.system(size: 11)).foregroundStyle(theme.secondary)
                 }
                 Spacer(minLength: 8)
@@ -116,10 +127,10 @@ struct ConnectAgentsSetting: View {
 
     var body: some View {
         switch model.registration {
-        case .connected: Label("Claude Code and Codex are connected", systemImage: "checkmark.circle")
-        case .needed: HStack { Text("Claude Code and Codex aren't connected yet"); Spacer(); Button("Connect…") { model.connectAgents() } }
+        case .connected: Label("Claude Code, Codex and Antigravity are connected", systemImage: "checkmark.circle")
+        case .needed: HStack { Text("Claude Code, Codex and Antigravity aren't connected yet"); Spacer(); Button("Connect…") { model.connectAgents() } }
         case .unavailable: Text("Connecting needs register-workstream.sh, which this build doesn't have").foregroundStyle(.secondary)
-        case .unknown: Text("Checking Claude Code and Codex…").foregroundStyle(.secondary)
+        case .unknown: Text("Checking your agents…").foregroundStyle(.secondary)
         }
     }
 }

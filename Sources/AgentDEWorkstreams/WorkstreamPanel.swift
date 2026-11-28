@@ -3,9 +3,9 @@ import AgentDEKit
 import SwiftUI
 import WorkstreamKit
 
-/// The workstream panel: the tab's agent's active workstream. A picker on top (its name; switch, start or
-/// rename one); then sections that appear when they have content, each folding and showing when it was
-/// last updated. Rules always shows, since it's where you add one.
+/// The workstream panel: the tab's agent's workstream, in sections that appear when they have content, each
+/// folding and showing when it was last updated. Rules always shows, since it's where you add one. A tab without a
+/// workstream shows how to start or join one instead (`NoWorkstream`).
 struct WorkstreamPanel: View {
     let tab: TabInfo
     @Environment(WorkstreamsModel.self) private var store
@@ -22,6 +22,10 @@ struct WorkstreamPanel: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 ConnectAgentsCard()
+                if store.workstreamsLoaded, store.workstream(for: tab) == nil {
+                    NoWorkstream(tab: tab)
+                    Spacer(minLength: 0)
+                } else {
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 0) {
                         sections(now: context.date)
@@ -29,6 +33,7 @@ struct WorkstreamPanel: View {
                     .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 .scrollIndicators(.automatic)
+                }
             }
         }
     }
@@ -37,7 +42,30 @@ struct WorkstreamPanel: View {
         let workstream = store.workstream(for: tab)
         let agents = workstream.map { store.agentTabs(of: $0) } ?? [tab]
         let asks = workstream?.openAsks ?? []
-        let activity = store.activity(of: workstream)
+        if let workstream {
+            // Its name (yours, else its agent's); right-click or double-click to rename.
+            Text(store.workstreamName(workstream, tab: tab))
+                .font(.system(size: 13, weight: .semibold)).foregroundStyle(theme.text)
+                .lineLimit(1).truncationMode(.tail)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 12).padding(.top, 10).padding(.bottom, 2)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) { store.renameWorkstream(workstream.id) }
+                .contextMenu { Button("Rename…") { store.renameWorkstream(workstream.id) } }
+                .help("Right-click or double-click to rename")
+            if let status = store.declaredStatus(for: tab, now: now) {
+                // What an agent said the work is doing while idle (set_status).
+                HStack(spacing: 5) {
+                    Circle().fill(status.state == .blocked ? Theme.needsYou : status.state == .done ? Theme.doneUnseen : theme.muted)
+                        .frame(width: 6, height: 6)
+                    Text({ let l = status.label(now: now); return l.prefix(1).uppercased() + l.dropFirst() }() + (status.note.map { " · " + $0 } ?? ""))
+                        .font(.system(size: 11.5)).foregroundStyle(theme.secondary)
+                        .lineLimit(2)
+                }
+                .padding(.horizontal, 12).padding(.bottom, 4)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
         if !asks.isEmpty {
             PanelSection(key: "waiting", title: "Waiting on you", count: "\(asks.count)", updated: workstream?.waiting?.updated, now: now, tab: tab) {
                 VStack(alignment: .leading, spacing: 8) {
@@ -96,14 +124,6 @@ struct WorkstreamPanel: View {
                 }
             }
         }
-        let messages = activity.messages()
-        if !messages.isEmpty {
-            PanelSection(key: "messages", title: "Messages", count: "\(messages.count)", updated: messages.first?.message.at, now: now, tab: tab) {
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(Array(messages.enumerated()), id: \.offset) { _, row in MessageRow(row: row, now: now) }
-                }
-            }
-        }
         if let memory = workstream?.memory, !memory.items.isEmpty {
             PanelSection(key: "memory", title: "Memory", count: "\(memory.items.count)", updated: memory.updated, now: now, tab: tab, defaultOpen: false) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -122,11 +142,25 @@ struct WorkstreamPanel: View {
                 .opacity(stale ? 0.5 : 1)
             }
         }
-        planSections(agents: agents, now: now)
-        scheduledSection(workstream: workstream, agents: agents, now: now)
-        filesSection(workstream: workstream, activity: activity, now: now)
-        artifactsSection(workstream: workstream, activity: activity, agents: agents, now: now)
-        StatsSection(tab: tab, agents: agents, now: now)
+        pinnedSection(workstream: workstream, now: now)
+    }
+
+    /// What agents and you pinned to the workstream: files (with notes), then artifacts.
+    @ViewBuilder private func pinnedSection(workstream: Workstream?, now: Date) -> some View {
+        let files = workstream?.files?.items ?? []
+        let artifacts = workstream?.pinnedArtifacts?.items ?? []
+        if !files.isEmpty || !artifacts.isEmpty {
+            let updated = [workstream?.files?.updated, workstream?.pinnedArtifacts?.updated].compactMap { $0 }.max()
+            PanelSection(key: "pinned", title: "Pinned", count: "\(files.count + artifacts.count)", updated: updated, now: now, tab: tab) {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(files, id: \.path) { item in PinnedFileRow(item: item, tab: tab) }
+                    ForEach(artifacts, id: \.url) { artifact in
+                        ArtifactRow(row: WorkstreamActivity.AgentArtifact(agent: "", artifact: artifact), tab: tab, agent: nil, now: now,
+                                    pinned: true, canPin: true)
+                    }
+                }
+            }
+        }
     }
 
     /// A Memory item's date: "Oct 21", with the year when it isn't this year's.
@@ -135,32 +169,55 @@ struct WorkstreamPanel: View {
         return date.formatted(sameYear ? .dateTime.month(.abbreviated).day() : .dateTime.month(.abbreviated).day().year())
     }
 
-    private func agentName(_ session: String, _ agents: [TabInfo]) -> String? {
-        agents.first { $0.agentSession == session }.map { $0.title }
+}
+
+/// The Activity tab: what the agent in this tab did, from its transcript and its own tools, with or without a
+/// workstream: its plan, what it scheduled, the files it read or edited, the artifacts it made or linked, and its Stats.
+struct ActivityPanel: View {
+    let tab: TabInfo
+    @Environment(WorkstreamsModel.self) private var store
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 60)) { context in
+            ScrollView(.vertical) {
+                VStack(alignment: .leading, spacing: 0) {
+                    let workstream = store.workstream(for: tab)
+                    planSections(agents: [tab], now: context.date)
+                    scheduledSection(workstream: workstream, agents: [tab], now: context.date)
+                    filesSection(workstream: workstream, activity: store.activity(ofTab: tab), now: context.date)
+                    artifactsSection(workstream: workstream, activity: store.activity(ofTab: tab), now: context.date)
+                    StatsSection(tab: tab, agents: [tab], now: context.date)
+                    // Only before the agent has a session: after that, Stats (at least) has something to show.
+                    if tab.agentSession == nil {
+                        Text("What this tab's agent does shows up here once it has started.")
+                            .font(.system(size: 12)).foregroundStyle(theme.muted)
+                            .padding(12)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+        .onAppear { store.watchActivity(of: tab) }
+        .onChange(of: tab.agentSession) { store.watchActivity(of: tab) }
     }
 
-    /// Pinned files (yours and the agent's, with notes), then every file the attached agents read or edited,
-    /// sorted and filtered as you choose (most recent first by default).
+    /// Every file the agent read or edited, sorted and filtered as you choose (most recent first by default).
     @ViewBuilder private func filesSection(workstream: Workstream?, activity: WorkstreamActivity, now: Date) -> some View {
-        let pinned = workstream?.files?.items ?? []
-        let shown = Set(pinned.map(\.path))
-        let files = activity.allFiles().filter { !shown.contains($0.path) && FileManager.default.fileExists(atPath: $0.path) }
+        let pinned = Set((workstream?.files?.items ?? []).map(\.path))
+        let files = activity.allFiles().filter { FileManager.default.fileExists(atPath: $0.path) }
         let hidden = Set(workstream?.hidden ?? [])
-        if !pinned.isEmpty || !files.isEmpty {
-            let updated = [workstream?.files?.updated, files.compactMap(\.lastEdit).max()].compactMap { $0 }.max()
-            PanelSection(key: "files", title: "Files", updated: updated, now: now, tab: tab) {
+        if !files.isEmpty {
+            PanelSection(key: "files", title: "Files", count: "\(files.count)", updated: files.compactMap(\.lastEdit).max(), now: now, tab: tab) {
                 VStack(alignment: .leading, spacing: 1) {
-                    if !pinned.isEmpty {
-                        FilesSubheading(title: "Pinned")
-                        ForEach(pinned, id: \.path) { item in PinnedFileRow(item: item, tab: tab) }
-                    }
-                    if !files.isEmpty {
-                        SortedList(files: true, heading: pinned.isEmpty ? nil : "Activity", now: now,
+                    Group {
+                        SortedList(files: true, heading: nil, now: now,
                                    items: files.map { ListItem(key: $0.path, name: ($0.path as NSString).lastPathComponent,
                                                                date: $0.lastEdit ?? $0.lastTouch, count: $0.count,
                                                                opened: store.host.viewerOpens($0.path),
                                                                lastOpened: store.host.viewerLastOpened($0.path), hidden: hidden.contains($0.path)) }) { item, detail in
-                            ActivityFileRow(path: item.key, detail: detail, tab: tab, hidden: item.hidden)
+                            ActivityFileRow(path: item.key, detail: detail, tab: tab, hidden: item.hidden, pinned: pinned.contains(item.key),
+                                            canPin: workstream != nil)
                         }
                     }
                 }
@@ -168,27 +225,19 @@ struct WorkstreamPanel: View {
         }
     }
 
-    /// Artifacts you pinned, then the ones the attached agents made or linked, newest first. Pinning is yours
-    /// alone: right-click an artifact (or ◇ Pin in the viewer while it's open).
-    @ViewBuilder private func artifactsSection(workstream: Workstream?, activity: WorkstreamActivity, agents: [TabInfo], now: Date) -> some View {
-        let pinned = workstream?.pinnedArtifacts?.items ?? []
-        let pinnedURLs = Set(pinned.map(\.url))
-        let recent = activity.artifacts(500).filter { !pinnedURLs.contains($0.artifact.url) }
+    /// The artifacts the agent made or linked, newest first. Pinning one (to the tab's workstream) is yours alone:
+    /// right-click it (or ◇ Pin in the viewer while it's open).
+    @ViewBuilder private func artifactsSection(workstream: Workstream?, activity: WorkstreamActivity, now: Date) -> some View {
+        let pinnedURLs = Set((workstream?.pinnedArtifacts?.items ?? []).map(\.url))
+        let recent = activity.artifacts(500)
         let hidden = Set(workstream?.hidden ?? [])
-        if !pinned.isEmpty || !recent.isEmpty {
-            let updated = [workstream?.pinnedArtifacts?.updated, recent.first?.artifact.at].compactMap { $0 }.max()
-            PanelSection(key: "artifacts", title: "Artifacts", count: "\(pinned.count + recent.filter { !hidden.contains($0.artifact.url) }.count)", updated: updated, now: now, tab: tab) {
+        if !recent.isEmpty {
+            PanelSection(key: "artifacts", title: "Artifacts", count: "\(recent.filter { !hidden.contains($0.artifact.url) }.count)", updated: recent.first?.artifact.at, now: now, tab: tab) {
                 VStack(alignment: .leading, spacing: 1) {
-                    if !pinned.isEmpty {
-                        FilesSubheading(title: "Pinned")
-                        ForEach(pinned, id: \.url) { artifact in
-                            ArtifactRow(row: WorkstreamActivity.AgentArtifact(agent: "", artifact: artifact), tab: tab, agent: nil, now: now, pinned: true)
-                        }
-                    }
-                    if !recent.isEmpty {
+                    Group {
                         let byURL = Dictionary(recent.map { ($0.artifact.url, $0) }, uniquingKeysWith: { a, _ in a })
                         let mentions = activity.artifactMentions()
-                        SortedList(files: false, heading: pinned.isEmpty ? nil : "Recent", now: now,
+                        SortedList(files: false, heading: nil, now: now,
                                    items: recent.map { row in
                                        ListItem(key: row.artifact.url, name: row.artifact.title ?? (row.artifact.url as NSString).lastPathComponent,
                                                 date: row.artifact.at, count: mentions[row.artifact.url] ?? 1,
@@ -196,8 +245,8 @@ struct WorkstreamPanel: View {
                                                 lastOpened: store.host.viewerLastOpened(row.artifact.url), hidden: hidden.contains(row.artifact.url))
                                    }) { item, _ in
                             if let row = byURL[item.key] {
-                                ArtifactRow(row: row, tab: tab, agent: activity.perAgent.count > 1 ? agentName(row.agent, agents) : nil, now: now,
-                                            hidden: item.hidden)
+                                ArtifactRow(row: row, tab: tab, agent: nil, now: now, pinned: pinnedURLs.contains(row.artifact.url),
+                                            hidden: item.hidden, canPin: workstream != nil)
                             }
                         }
                     }
@@ -206,9 +255,9 @@ struct WorkstreamPanel: View {
         }
     }
 
-    /// This agent's own to-do list, then the other attached agents' lists, folded and labeled.
+    /// The agent's own to-do list.
     @ViewBuilder private func planSections(agents: [TabInfo], now: Date) -> some View {
-        let lists = ([tab] + agents.filter { $0.id != tab.id }).compactMap { agent -> (TabInfo, PlanList)? in
+        let lists = agents.compactMap { agent -> (TabInfo, PlanList)? in
             guard agent.agentID != "codex", let session = agent.agentSession,
                   let list = store.plan(forSession: session), !list.steps.isEmpty else { return nil }
             return (agent, list)
@@ -232,7 +281,7 @@ struct WorkstreamPanel: View {
         }
     }
 
-    /// What the attached agents scheduled with Claude's own tools, soonest first, plus the folder's durable jobs.
+    /// What the agent scheduled with Claude's own tools, soonest first, plus the folder's durable jobs.
     @ViewBuilder private func scheduledSection(workstream: Workstream?, agents: [TabInfo], now: Date) -> some View {
         let perAgent = agents.compactMap { agent -> [(TabInfo?, ScheduledItem)]? in
             guard let session = agent.agentSession else { return nil }
@@ -240,7 +289,7 @@ struct WorkstreamPanel: View {
             return items.isEmpty ? nil : items.map { (agent, $0) }
         }.flatMap { $0 }
         let seen = Set(perAgent.map(\.1.id))
-        let durable = store.durableJobs(folder: workstream?.folder, now: now).filter { !seen.contains($0.id) }.map { (TabInfo?.none, $0) }
+        let durable = store.durableJobs(folder: workstream?.folder ?? tab.groupFolder, now: now).filter { !seen.contains($0.id) }.map { (TabInfo?.none, $0) }
         let rows = (perAgent + durable).sorted { $0.1.next < $1.1.next }
         if !rows.isEmpty {
             PanelSection(key: "scheduled", title: "Scheduled", count: "\(rows.count)", updated: nil, now: now, tab: tab) {
@@ -778,49 +827,15 @@ struct FlowRow: Layout {
     }
 }
 
-/// One cross-session message: who to whom, its first line, and its age; click to see all of it.
-private struct MessageRow: View {
-    let row: WorkstreamActivity.AgentMessage
-    let now: Date
-    @Environment(WorkstreamsModel.self) private var store
-    @Environment(\.theme) private var theme
-    @State private var expanded = false
-
-    var body: some View {
-        let me = store.tabs.first { $0.agentSession == row.agent }.map { $0.title }
-            ?? String(row.agent.prefix(8))
-        let (from, to) = row.message.outgoing ? (me, row.message.peer) : (row.message.peer, me)
-        Button { expanded.toggle() } label: {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text("\(from) → \(to)").font(.system(size: 11)).foregroundStyle(theme.muted).lineLimit(1)
-                    Spacer(minLength: 4)
-                    Text(PanelSectionTime.short(row.message.at, now: now)).font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.muted)
-                }
-                Text(expanded ? row.message.readable : firstLine)
-                    .font(.system(size: 12.5)).foregroundStyle(theme.secondary)
-                    .lineLimit(expanded ? nil : 1)
-                    .fixedSize(horizontal: false, vertical: expanded)
-                    .multilineTextAlignment(.leading)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .textSelection(.enabled)
-    }
-
-    private var firstLine: String {
-        row.message.readable.split(whereSeparator: \.isNewline).first.map(String.init) ?? row.message.readable
-    }
-}
-
 /// A file from the agents' transcripts (Recent or High activity): opens in the viewer. Right-click to pin or hide it.
 private struct ActivityFileRow: View {
     let path: String
     let detail: String
     let tab: TabInfo
     var hidden = false
+    var pinned = false
+    /// Pinning and hiding are kept in the tab's workstream: without one there's nowhere to keep them.
+    var canPin = true
     @Environment(WorkstreamsModel.self) private var store
     @Environment(\.theme) private var theme
     @State private var hovering = false
@@ -844,9 +859,11 @@ private struct ActivityFileRow: View {
         .onHover { hovering = $0 }
         .help(path.abbreviatingHome)
         .contextMenu {
-            Button("Pin") { store.togglePinned(path, in: tab) }
-            Button(hidden ? "Unhide" : "Hide") { store.toggleHidden(path, in: tab) }
-            Divider()
+            if canPin {
+                Button(pinned ? "Unpin" : "Pin") { store.togglePinned(path, in: tab) }
+                Button(hidden ? "Unhide" : "Hide") { store.toggleHidden(path, in: tab) }
+                Divider()
+            }
             Button("Copy Path") { copy(path) }
         }
     }
@@ -860,6 +877,8 @@ private struct ArtifactRow: View {
     let now: Date
     var pinned = false
     var hidden = false
+    /// Pinning and hiding are kept in the tab's workstream: without one there's nowhere to keep them.
+    var canPin = true
     @Environment(WorkstreamsModel.self) private var store
     @Environment(\.theme) private var theme
     @State private var hovering = false
@@ -886,11 +905,13 @@ private struct ArtifactRow: View {
         .onHover { hovering = $0 }
         .help(url.hasPrefix("/") ? url.abbreviatingHome : url)
         .contextMenu {
-            Button(pinned ? "Unpin" : "Pin") {
-                store.togglePinnedArtifact(TranscriptFacts.Artifact(url: url, title: title, at: row.artifact.at), in: tab)
+            if canPin {
+                Button(pinned ? "Unpin" : "Pin") {
+                    store.togglePinnedArtifact(TranscriptFacts.Artifact(url: url, title: title, at: row.artifact.at), in: tab)
+                }
+                if !pinned { Button(hidden ? "Unhide" : "Hide") { store.toggleHidden(url, in: tab) } }
+                Divider()
             }
-            if !pinned { Button(hidden ? "Unhide" : "Hide") { store.toggleHidden(url, in: tab) } }
-            Divider()
             Button("Copy Title") { copy(title) }
             Button(url.hasPrefix("/") ? "Copy Path" : "Copy Link") { copy(url) }
         }
@@ -1099,5 +1120,78 @@ private struct SortedList<Row: View>: View {
         case .created: item.created.map { PanelSectionTime.short($0, now: now) } ?? ""
         case .lastOpened: item.lastOpened.map { PanelSectionTime.short($0, now: now) } ?? ""
         }
+    }
+}
+
+/// A tab whose agent isn't in a workstream: Start one (named after the tab, in its group's folder) or Join one.
+/// Its agent can do the same with `manage_workstreams`.
+private struct NoWorkstream: View {
+    let tab: TabInfo
+    @Environment(WorkstreamsModel.self) private var store
+    @Environment(\.theme) private var theme
+
+    var body: some View {
+        let joinable = store.joinable(for: tab)
+        VStack(alignment: .leading, spacing: 8) {
+            Text("No workstream").font(.system(size: 12.5, weight: .medium)).foregroundStyle(theme.text)
+            Text("A shared record of this work, kept by its agents: overview, rules, memory, questions for you.")
+                .font(.system(size: 11.5)).foregroundStyle(theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button { store.newWorkstream(for: tab.id) } label: { chip("Start one", primary: true) }
+                    .buttonStyle(.plain)
+                    .help("A new workstream named \(tab.title), with this tab's agent in it")
+                if !joinable.here.isEmpty || !joinable.others.isEmpty {
+                    Menu {
+                        ForEach(joinable.here, id: \.id) { w in
+                            Button(store.workstreamName(w)) { store.switchWorkstream(of: tab.id, to: w.id) }
+                        }
+                        if !joinable.here.isEmpty, !joinable.others.isEmpty { Divider() }
+                        // Other folders (clones, worktrees): the recent ones, then the rest.
+                        if !joinable.others.isEmpty { Text("Other folders") }
+                        ForEach(joinable.others.prefix(Self.recentElsewhere), id: \.id) { w in
+                            Button(label(w)) { store.switchWorkstream(of: tab.id, to: w.id) }
+                        }
+                        if joinable.others.count > Self.recentElsewhere {
+                            Menu("More") {
+                                ForEach(joinable.others.dropFirst(Self.recentElsewhere).sorted { label($0).localizedCaseInsensitiveCompare(label($1)) == .orderedAscending }, id: \.id) { w in
+                                    Button(label(w)) { store.switchWorkstream(of: tab.id, to: w.id) }
+                                }
+                            }
+                        }
+                    } label: { chip("Join", primary: false, menu: true) }
+                    .menuStyle(.button)
+                    .buttonStyle(.plain)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
+                    .help("Join a workstream another agent started")
+                }
+            }
+            .padding(.top, 2)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    static let recentElsewhere = 12
+
+    /// A workstream from another folder, with that folder's name.
+    private func label(_ w: Workstream) -> String {
+        store.workstreamName(w) + (w.folder.map { "  ·  " + ($0 as NSString).lastPathComponent } ?? "")
+    }
+
+    /// A flat chip in the panel's colors (the system's bordered buttons look out of place on a dark panel).
+    private func chip(_ title: String, primary: Bool, menu: Bool = false) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+            if menu { Image(systemName: "chevron.down").font(.system(size: 8, weight: .semibold)) }
+        }
+        .font(.system(size: 11.5, weight: .medium))
+        .foregroundStyle(primary ? theme.text : theme.secondary)
+        .padding(.horizontal, 9).padding(.vertical, 4)
+        .background(RoundedRectangle(cornerRadius: 6).fill(theme.text.opacity(primary ? 0.12 : 0.06)))
+        .overlay(RoundedRectangle(cornerRadius: 6).stroke(theme.text.opacity(0.12), lineWidth: 0.5))
+        .contentShape(RoundedRectangle(cornerRadius: 6))
     }
 }

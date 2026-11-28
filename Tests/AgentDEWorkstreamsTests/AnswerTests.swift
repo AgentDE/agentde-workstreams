@@ -21,3 +21,19 @@ struct AnswerTests {
         #expect(WorkstreamsModel.askRecipient(session: nil, tabs: []) == .viewing)
     }
 }
+
+/// Each tab's agent is recorded as its own kind, so other agents see what they're messaging.
+@Suite("Agent kinds")
+struct AgentKindTests {
+    func tab(_ kind: TabKind, _ agent: String?) -> TabInfo {
+        TabInfo(id: UUID(), groupID: UUID(), kind: kind, agentID: agent, folder: "/tmp", groupFolder: "/tmp", title: "t",
+                agentSession: "s", agentPresent: true, state: .none)
+    }
+
+    @Test func tabsRecordTheirAgentsKind() {
+        #expect(WorkstreamsModel.kind(of: tab(.agent, "codex")) == "codex")
+        #expect(WorkstreamsModel.kind(of: tab(.agent, "antigravity")) == "antigravity")
+        #expect(WorkstreamsModel.kind(of: tab(.agent, "claude")) == "claude")
+        #expect(WorkstreamsModel.kind(of: tab(.shell, nil)) == "claude")   // Claude started in a shell tab
+    }
+}

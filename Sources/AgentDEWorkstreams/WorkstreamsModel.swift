@@ -32,6 +32,9 @@ public final class WorkstreamsModel {
     }()
     /// Whether Claude Code and Codex are connected to the workstream server (`Registration.swift`).
     var registration: WorkstreamRegistration.Status = .unknown
+    /// Checks registration again when the app comes to the front while it's needed (connected from a terminal meanwhile).
+    @ObservationIgnored var registrationObserver: NSObjectProtocol?
+    @ObservationIgnored var registrationCheckedAt = Date.distantPast
     @ObservationIgnored let workstreamQueue = DispatchQueue(label: "agentde.workstreams", qos: .utility)
     /// Per workstream: why its changes aren't saved, until they all are (shown at the top of its panel).
     var writeErrors: [String: String] = [:]
@@ -49,6 +52,10 @@ public final class WorkstreamsModel {
     @ObservationIgnored var transcriptScanners: [String: (url: URL, scanner: TranscriptScanner, saved: UInt64, savedAt: Date)] = [:]
     /// Overlapping edits already noted, by key (file and pair of agents), with when; kept a day.
     @ObservationIgnored var notedOverlaps: [String: Date] = [:]
+    /// Sessions an Activity tab shows, whose transcripts are read like workstream agents'.
+    @ObservationIgnored var activitySessions: Set<String> = []
+    /// Set when the app quits: transcript scans stop between chunks and files (read from the transcript queue).
+    @ObservationIgnored let stopping = LockedFlag()
     /// Status line input saved by the `workstream-mcp statusline` wrapper, read for Stats, cached by file date.
     @ObservationIgnored var statusLineCache: [String: (checked: Date, status: StatusLineFeed.Status?)] = [:]
     @ObservationIgnored var rateLimitsCache: (checked: Date, status: StatusLineFeed.Status?)?
@@ -139,14 +146,17 @@ public final class WorkstreamsModel {
 
     // MARK: Startup and following agents
 
-    /// Gives each agent tab without one a workstream id of its own.
-    func assignWorkstreams() {
-        for tab in tabs where tab.isAgent && workstreamID(of: tab) == nil { setWorkstreamID(UUID().uuidString, of: tab.id) }
+    /// The session a tab's agent is listed under: its own, else its tab's stand-in when the agent joined a
+    /// workstream before its session was known (`AgentContext.placeholderSession`).
+    func listedSession(of tab: TabInfo) -> String? {
+        if let session = tab.agentSession { return session }
+        let placeholder = AgentContext.placeholderSession(tab: tab.id.uuidString)
+        return workstreamSessionIndex[placeholder] != nil ? placeholder : nil
     }
 
-    /// Gives restored tabs without one a workstream id, then loads the workstreams and starts watching.
+    /// Loads the workstreams and starts watching. A tab has a workstream only when its agent started or joined
+    /// one (the panel, `manage_workstreams`, New → Workstream…, a fork of an agent that has one).
     func startWorkstreams() {
-        assignWorkstreams()
         checkRegistration()
         try? FileManager.default.createDirectory(at: workstreamStore.directory, withIntermediateDirectories: true,
                                                  attributes: [.posixPermissions: 0o700])
@@ -181,7 +191,7 @@ public final class WorkstreamsModel {
                 if workstreamsChanged { self.reloadWorkstreams() }
                 let loaded = planSessions.filter { self.plans[$0] != nil }
                 if !loaded.isEmpty { self.loadPlans(Array(loaded)) }
-                let attached = transcriptSessions.filter { self.workstreamSessionIndex[$0] != nil }
+                let attached = transcriptSessions.filter { self.workstreamSessionIndex[$0] != nil || self.activitySessions.contains($0) }
                 if !attached.isEmpty { self.loadTranscripts(Array(attached)) }
             }
         }
@@ -216,30 +226,39 @@ public final class WorkstreamsModel {
     /// switch through the MCP server).
     func followSessionIndex() {
         for tab in tabs {
-            guard let session = tab.agentSession, let id = workstreamSessionIndex[session], workstreamID(of: tab) != id else { continue }
+            guard let session = listedSession(of: tab), let id = workstreamSessionIndex[session], workstreamID(of: tab) != id else { continue }
             setWorkstreamID(id, of: tab.id)
         }
     }
 
-    /// Attaches each tab's agent session to the tab's workstream when no workstream lists it yet (a new
-    /// agent, or a `/clear` in the tab), or back to the one it left (a resume), and records the tab on its entry. Writes only what's missing.
+    /// Attaches each tab's agent session where it belongs when no workstream lists it yet: back to the one it
+    /// left (a resume), to the one it joined under its tab's stand-in before its session was known, or to its tab's
+    /// (a new agent or a `/clear` in a tab that has one). A tab without a workstream stays without one. Records the
+    /// tab and name on the entry. Writes only what's missing.
     func attachAgentSessions() {
         guard workstreamsLoaded else { return }
+        dropOrphanedStandIns()
         let former = WorkstreamStore.formerIndex(Array(workstreams.values))
-        assignWorkstreams()
         do {
             for tab in tabs {
-                guard let id = workstreamID(of: tab), let session = tab.agentSession else { continue }
+                let placeholder = AgentContext.placeholderSession(tab: tab.id.uuidString)
+                guard let session = listedSession(of: tab) else { continue }
+                // The tab's own workstream counts once it exists (an id given before workstreams were opt-in may not).
+                let own = workstreamID(of: tab).flatMap { workstreams[$0] != nil ? $0 : nil }
                 let current = workstreamSessionIndex[session]
                 let entry = current.flatMap { workstreams[$0] }?.agents.first { $0.session == session }
-                if current != nil, entry?.tab == tab.id.uuidString { continue }
+                if let current, entry?.tab == tab.id.uuidString {
+                    // Its name follows the tab's title, which is how other agents address it in messages.
+                    if let entry, entry.name != tab.title { modifyWorkstream(current) { $0.setAgentName(tab.title, of: session) } }
+                    continue
+                }
                 // A resumed session rejoins the workstream it left when its tab closed; the tab follows it there.
-                let target = current ?? former[session] ?? id
+                guard let target = current ?? former[session] ?? workstreamSessionIndex[placeholder] ?? own else { continue }
                 let key = target + "/" + session
                 guard !pendingSessionAttachments.contains(key) else { continue }
                 pendingSessionAttachments.insert(key)
                 let store = workstreamStore
-                let kind = tab.agentID == "codex" ? "codex" : "claude"
+                let kind = Self.kind(of: tab)
                 let tabID = tab.id.uuidString
                 let folder = tab.groupFolder
                 workstreamQueue.async { [weak self] in
@@ -256,9 +275,22 @@ public final class WorkstreamsModel {
         }
     }
 
+    /// Stand-in entries (`tab-<id>`) whose tab is gone: an agent that never reported its own session, in a tab that
+    /// closed (or closed under an earlier build that didn't detach it). They can't be messaged or named, so they go.
+    func dropOrphanedStandIns() {
+        guard !tabs.isEmpty else { return }   // tabs not known yet: don't take everyone's for gone
+        let open = Set(tabs.map { AgentContext.placeholderSession(tab: $0.id.uuidString) })
+        for workstream in workstreams.values {
+            let orphans = workstream.agents.filter { $0.session.hasPrefix("tab-") && !open.contains($0.session) }.map(\.session)
+            guard !orphans.isEmpty else { continue }
+            DebugLog.log("dropping \(orphans.count) stand-in agent(s) whose tab is gone from \(workstream.id.prefix(8))", "workstream")
+            modifyWorkstream(workstream.id) { w in for session in orphans { w.detach(session: session) } }
+        }
+    }
+
     /// A tab closed: its agent leaves its workstream (its open asks go too); the workstream stays.
     func detachAgent(of tab: TabInfo) {
-        guard let id = workstreamID(of: tab), let session = tab.agentSession else { return }
+        guard let session = listedSession(of: tab), let id = workstreamSessionIndex[session] ?? workstreamID(of: tab) else { return }
         modifyWorkstream(id) { $0.detach(session: session) }
     }
 
@@ -334,6 +366,21 @@ public final class WorkstreamsModel {
         askDeadlineTimer = timer
     }
 
+    // MARK: Messages
+
+    /// What a tab's agent is recorded as in its workstream: the agent's id ("codex", "antigravity"…), and
+    /// "claude" for Claude in a shell tab.
+    static func kind(of tab: TabInfo) -> String { tab.kind == .agent ? (tab.agentID ?? "claude") : "claude" }
+
+    /// The tab an agent runs in: by its session, or (a stand-in, or an agent whose session the tab hasn't
+    /// learned yet) by the tab its entry names.
+    static func tab(of agent: Workstream.Agent, in tabs: [TabInfo]) -> TabInfo? {
+        // The tab its entry names, only while that tab has no session of its own: after a /clear, or with an older
+        // session still listing it, the tab runs someone else.
+        tabs.first { $0.agentSession == agent.session }
+            ?? agent.tab.flatMap { id in tabs.first { $0.id.uuidString == id && $0.agentSession == nil } }
+    }
+
     // MARK: Switching
 
     /// Makes `id` the tab's workstream; its agent moves over (its open asks stay where they were asked).
@@ -341,17 +388,17 @@ public final class WorkstreamsModel {
         guard let tab = host.tabInfo(tabID), workstreamID(of: tab) != id else { return }
         setWorkstreamID(id, of: tabID)
         let folder = tab.groupFolder
-        guard let session = tab.agentSession else {
-            if workstreams[id] == nil { modifyWorkstream(id) { $0.folder = folder } }
-            return
-        }
+        if workstreams[id] == nil { modifyWorkstream(id) { $0.folder = folder } }
+        // An agent whose session isn't known yet joins under its tab's stand-in, so its server finds it; the real
+        // session takes its place once known (`WorkstreamStore.adopt`).
+        guard let session = tab.agentSession ?? (tab.isAgent ? AgentContext.placeholderSession(tab: tab.id.uuidString) : nil) else { return }
         workstreamSessionIndex[session] = id
         for (other, workstream) in workstreams where other != id && workstream.agents.contains(where: { $0.session == session }) {
             workstreams[other]?.detach(session: session, clearAsks: false)
         }
-        workstreams[id, default: Workstream(id: id, folder: folder)].attach(session: session, kind: tab.agentID == "codex" ? "codex" : "claude", tab: tab.id.uuidString)
+        workstreams[id, default: Workstream(id: id, folder: folder)].attach(session: session, kind: Self.kind(of: tab), tab: tab.id.uuidString)
         let store = workstreamStore
-        let kind = tab.agentID == "codex" ? "codex" : "claude"
+        let kind = Self.kind(of: tab)
         workstreamQueue.async {
             do { try store.moveAgent(session: session, kind: kind, tab: tab.id.uuidString, to: id, folder: folder) } catch {
                 DebugLog.log("couldn't move session \(session.prefix(8)) to workstream \(id.prefix(8)): \(error)", "workstream")
@@ -377,12 +424,51 @@ public final class WorkstreamsModel {
         switchWorkstream(of: tabID, to: id)
     }
 
+    /// The panel's Start one: a new workstream in the tab's group folder, named after the tab, with its agent in it.
     func newWorkstream(for tabID: UUID) {
         guard let tab = host.tabInfo(tabID) else { return }
         let id = UUID().uuidString
         let folder = tab.groupFolder
-        modifyWorkstream(id) { $0.folder = folder }
+        let name = tab.title
+        modifyWorkstream(id) { $0.folder = folder; if !name.isEmpty { $0.name = name } }
         switchWorkstream(of: tabID, to: id)
+    }
+
+    /// Workstreams the panel's Join offers a tab: its group folder's first, then the rest, each list by name.
+    /// What the tab's workstream says the work is doing (`set_status`), while it holds: until its time passes, and
+    /// until the agent that set it starts another turn. A workstream's status shows on all its agents' tabs.
+    func declaredStatus(for tab: TabInfo, now: Date = Date()) -> DeclaredStatus? {
+        guard let status = workstream(for: tab)?.status, let state = DeclaredStatus.State(rawValue: status.state) else { return nil }
+        let setter: TabInfo? = status.session.flatMap { session in
+            Self.said(session, in: tab) ? tab : tabs.first { Self.said(session, in: $0) }
+        }
+        guard status.current(now: now, setterTurnStarted: setter?.turnStartedAt) else { return nil }
+        return DeclaredStatus(state: state, note: status.note, until: status.until, saidHere: setter?.id == tab.id)
+    }
+
+    /// Whether `session` is the agent in `tab`: its session, or the stand-in it had before its session was known.
+    static func said(_ session: String, in tab: TabInfo) -> Bool {
+        session == tab.agentSession || session == AgentContext.placeholderSession(tab: tab.id.uuidString)
+    }
+
+    /// When the agent that set the workstream's status has gone on to another turn, or it timed out, it's taken
+    /// off the record, so agents reading the workstream don't see it either.
+    func clearLapsedStatus(after tab: TabInfo) {
+        guard let workstream = workstream(for: tab), let status = workstream.status,
+              let session = status.session, Self.said(session, in: tab),
+              !status.current(setterTurnStarted: tab.turnStartedAt) else { return }
+        modifyWorkstream(workstream.id) { if $0.status == status { $0.status = nil } }
+    }
+
+    /// Workstreams a tab's agent can join: its folder's by name, then other folders' (other clones, worktrees),
+    /// most recently changed first.
+    func joinable(for tab: TabInfo) -> (here: [Workstream], others: [Workstream]) {
+        let candidates = workstreams.values.filter { !$0.agents.isEmpty || $0.name != nil }
+        let here = candidates.filter { $0.folder == tab.groupFolder }
+            .sorted { workstreamName($0).localizedCaseInsensitiveCompare(workstreamName($1)) == .orderedAscending }
+        let others = candidates.filter { $0.folder != tab.groupFolder }
+            .sorted { ($0.lastChanged ?? .distantPast, workstreamName($1)) > ($1.lastChanged ?? .distantPast, workstreamName($0)) }
+        return (here, others)
     }
 
     /// New → Workstream… in a group's menu: asks for a name, makes a branch and worktree of that name beside the
@@ -473,28 +559,45 @@ public final class WorkstreamsModel {
     /// its snapshot in the cache (`TranscriptCache`), and the snapshot is refreshed as it reads, so a long
     /// transcript is read once rather than on every launch.
     func loadTranscripts(_ sessions: [String]) {
-        let kinds = Dictionary(workstreams.values.flatMap(\.agents).map { ($0.session, $0.kind) }, uniquingKeysWith: { a, _ in a })
+        var kinds = Dictionary(workstreams.values.flatMap(\.agents).map { ($0.session, $0.kind) }, uniquingKeysWith: { a, _ in a })
+        // Agents shown only in an Activity tab: their tab says what they run.
+        for tab in tabs { if let session = tab.agentSession, kinds[session] == nil, let agent = tab.agentID { kinds[session] = agent } }
         transcriptQueue.async { [weak self] in
             guard let self else { return }
             var updated: [(String, Schedule, TranscriptFacts)] = []
-            for session in sessions {
-                if self.transcriptScanners[session] == nil {
-                    let format: TranscriptScanner.Format = kinds[session] == "codex" ? .codex : .claude
-                    let url = format == .codex ? CodexLogs.log(session: session) : NativeSchedule.transcript(session: session)
-                    guard let url else { continue }
-                    let scanner = TranscriptCache.scanner(session: session, format: format)
-                    self.transcriptScanners[session] = (url, scanner, scanner.offset, Date())
+            /// Reads what's new in one transcript, saving its snapshot now and then.
+            func step(_ key: String, url: URL, format: TranscriptScanner.Format) -> TranscriptScanner {
+                if self.transcriptScanners[key] == nil {
+                    let scanner = TranscriptCache.scanner(session: key, format: format)
+                    self.transcriptScanners[key] = (url, scanner, scanner.offset, Date())
                 }
-                guard var entry = self.transcriptScanners[session] else { continue }
-                entry.scanner.scan(entry.url)
+                var entry = self.transcriptScanners[key]!
+                entry.scanner.scan(entry.url, shouldStop: { self.stopping.value })
                 let advanced = entry.scanner.offset > entry.saved
                 if advanced, entry.scanner.offset - entry.saved >= 2 << 20 || Date().timeIntervalSince(entry.savedAt) > 120 {
-                    TranscriptCache.save(entry.scanner, session: session)
+                    TranscriptCache.save(entry.scanner, session: key)
                     entry.saved = entry.scanner.offset
                     entry.savedAt = Date()
-                    self.transcriptScanners[session] = entry
+                    self.transcriptScanners[key] = entry
                 }
-                updated.append((session, entry.scanner.schedule, entry.scanner.currentFacts))
+                return entry.scanner
+            }
+            for session in sessions {
+                if self.stopping.value { break }   // the app is quitting
+                let format: TranscriptScanner.Format = kinds[session] == "codex" ? .codex : .claude
+                guard let url = self.transcriptScanners[session]?.url
+                    ?? (format == .codex ? CodexLogs.log(session: session) : NativeSchedule.transcript(session: session)) else { continue }
+                let scanner = step(session, url: url, format: format)
+                var facts = scanner.currentFacts
+                // Claude's subagents write their own transcripts; their tokens count toward this session's cost.
+                if format == .claude {
+                    for file in NativeSchedule.subagentTranscripts(of: url) {
+                        if self.stopping.value { break }
+                        let key = session + "-" + file.deletingPathExtension().lastPathComponent
+                        facts = facts.addingUsage(of: step(key, url: file, format: .claude).currentFacts)
+                    }
+                }
+                updated.append((session, scanner.schedule, facts))
             }
             DispatchQueue.main.async {
                 for (session, schedule, facts) in updated {
@@ -507,15 +610,36 @@ public final class WorkstreamsModel {
     }
 
     /// Writes every scanner's snapshot that's behind (at quit), so the next launch picks up where this one stopped.
-    func saveTranscriptSnapshots() {
-        transcriptQueue.sync {
+    /// At quit, it first asks a scan in progress to stop (between chunks and files), then waits for the queue at
+    /// most `wait` seconds: a long first scan (a session with hundreds of subagent transcripts) must not hold up
+    /// quitting. If the queue is still busy, nothing is saved; snapshots are saved as scans go anyway.
+    func saveTranscriptSnapshots(wait: TimeInterval = 1.5) {
+        stopping.value = true
+        let done = DispatchSemaphore(value: 0)
+        transcriptQueue.async { [self] in
             for (session, entry) in transcriptScanners where entry.scanner.offset > entry.saved {
                 TranscriptCache.save(entry.scanner, session: session)
             }
+            done.signal()
+        }
+        if done.wait(timeout: .now() + wait) == .timedOut {
+            DebugLog.log("transcript reading still busy at quit; snapshots not saved this time", "workstream")
         }
     }
 
     /// The transcript facts of a workstream's agents, merged (Files' Recent and High activity, Messages, Artifacts).
+    /// The Activity tab's: the agent in this tab alone, whether or not it's in a workstream.
+    func activity(ofTab tab: TabInfo) -> WorkstreamActivity {
+        WorkstreamActivity(tab.agentSession.flatMap { session in transcriptFacts[session].map { [(session, $0)] } } ?? [])
+    }
+
+    /// Reads (then keeps reading, as it grows) the transcript of the agent an Activity tab shows, even when it's in
+    /// no workstream.
+    func watchActivity(of tab: TabInfo) {
+        guard let session = tab.agentSession else { return }
+        if activitySessions.insert(session).inserted || transcriptFacts[session] == nil { loadTranscripts([session]) }
+    }
+
     func activity(of workstream: Workstream?) -> WorkstreamActivity {
         WorkstreamActivity((workstream?.agents ?? []).compactMap { agent in transcriptFacts[agent.session].map { (agent.session, $0) } })
     }
@@ -807,4 +931,14 @@ public final class WorkstreamsModel {
 
     /// The warning for a tab's workstream while changes to it aren't saved.
     func writeError(for tab: TabInfo) -> String? { workstreamID(of: tab).flatMap { writeErrors[$0] } }
+}
+
+/// A Bool read and written from more than one thread.
+final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    var value: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return flag }
+        set { lock.lock(); flag = newValue; lock.unlock() }
+    }
 }
