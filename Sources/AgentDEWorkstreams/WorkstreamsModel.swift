@@ -756,7 +756,7 @@ public final class WorkstreamsModel {
     /// says why, rather than landing in another conversation or vanishing.
     func answer(_ ask: Workstream.Ask, with option: String, in tab: TabInfo) {
         guard let id = workstreamID(of: tab), let target = recipient(of: ask, viewing: tab) else { return }
-        guard host.type(ask.reply(option) + "\r", into: target.id) else { return notDelivered(ask, to: target) }
+        guard host.type(ask.reply(option) + "\r", into: target.id, byYou: true) else { return notDelivered(ask, to: target) }
         modifyWorkstream(id) { $0.resolve(ask: ask.id, by: "you", answer: option) }
     }
 
@@ -845,9 +845,9 @@ public final class WorkstreamsModel {
         guard let id = workstreamID(of: tab) else { return }
         // A dismissal needs no reply: tell the asking agent when it's running, and close the ask either way.
         if let session = ask.agent, let target = tabs.first(where: { $0.agentSession == session }) {
-            host.type(ask.dismissal + "\r", into: target.id)
+            host.type(ask.dismissal + "\r", into: target.id, byYou: true)
         } else if ask.agent == nil {
-            host.type(ask.dismissal + "\r", into: tab.id)
+            host.type(ask.dismissal + "\r", into: tab.id, byYou: true)
         }
         modifyWorkstream(id) { $0.resolve(ask: ask.id, by: "you", answer: nil) }
     }
